@@ -77,6 +77,7 @@ export async function liveProfileMatch(paths, profile, vaultFile) {
       && definition.experimental_bearer_token === profile.apiKey;
     const contextMetadataStale = hasModelContextOverrides(config)
       || hasWindowsSandboxConflict(config)
+      || hasDeprecatedCodexSettings(config)
       || hasStaleApiModelCatalog(paths, config, profile, modelCatalogText);
     const expectedModel = activeProfileModel(profile).toLowerCase();
     const modelMatches = !expectedModel || String(config.model || "").trim().toLowerCase() === expectedModel;
@@ -108,6 +109,7 @@ export async function liveProfileMatch(paths, profile, vaultFile) {
   const contextConfigStale = hasModelContextOverrides(config)
     || Object.hasOwn(config, "model_catalog_json")
     || hasWindowsSandboxConflict(config)
+    || hasDeprecatedCodexSettings(config)
     || hasReservedOfficialProviderOverride(config)
     || String(config.model || "").trim() !== String(profile.model || "").trim();
   const matches = baseMatches && !contextConfigStale;
@@ -242,6 +244,7 @@ export async function setOfficialWindowsSandboxFallback(paths) {
   const configText = await fs.readFile(paths.config, "utf8").catch(() => "");
   const config = parseToml(configText);
   normalizeWindowsSandboxCompatibility(config);
+  normalizeDeprecatedCodexSettings(config);
   config.windows = { ...(config.windows || {}), sandbox: "unelevated" };
   const temporary = `${paths.config}.${process.pid}-${Date.now()}.sandbox-fallback.tmp`;
   await fs.mkdir(paths.home, { recursive: true });
@@ -273,6 +276,7 @@ function buildApiConfig(profile, liveConfig = "", catalogPath = "") {
   for (const key of ["base_url", "openai_base_url", "chatgpt_base_url", "model_catalog_json", "OPENAI_API_KEY"]) delete config[key];
   clearModelContextOverrides(config);
   normalizeWindowsSandboxCompatibility(config);
+  normalizeDeprecatedCodexSettings(config);
   enforceFileCredentials(config);
   config.model = model;
   config.model_provider = provider;
@@ -319,6 +323,7 @@ function selectProfileModel(configText, profile, provider) {
   clearModelContextOverrides(config);
   if (provider === "openai") {
     normalizeWindowsSandboxCompatibility(config);
+    normalizeDeprecatedCodexSettings(config);
     // The official provider is built into Codex and cannot be declared under
     // [model_providers]. Clear the whole managed provider table so stale API
     // routes cannot be inherited by the official profile.
@@ -378,6 +383,21 @@ function normalizeWindowsSandboxCompatibility(config) {
 
 function hasWindowsSandboxConflict(config) {
   return config?.windows?.sandbox_private_desktop === false;
+}
+
+function normalizeDeprecatedCodexSettings(config) {
+  if (!config?.computer_use?.windows || !Object.hasOwn(config.computer_use.windows, "always_allowed_app_ids")) return;
+  const windows = { ...config.computer_use.windows };
+  delete windows.always_allowed_app_ids;
+  const computerUse = { ...config.computer_use };
+  if (Object.keys(windows).length) computerUse.windows = windows;
+  else delete computerUse.windows;
+  if (Object.keys(computerUse).length) config.computer_use = computerUse;
+  else delete config.computer_use;
+}
+
+function hasDeprecatedCodexSettings(config) {
+  return Boolean(config?.computer_use?.windows && Object.hasOwn(config.computer_use.windows, "always_allowed_app_ids"));
 }
 
 function hasReservedOfficialProviderOverride(config) {

@@ -1,6 +1,7 @@
 const REPOSITORY = "https://github.com/guanjingyang0015/Codex-Galaxy";
 
 const RELEASES = [
+  { version: "3.4.5", tag: "v3.4.5", commit: null, actionsRun: null, url: `${REPOSITORY}/releases/tag/v3.4.5` },
   { version: "3.4.4", tag: "v3.4.4", commit: null, actionsRun: null, url: `${REPOSITORY}/releases/tag/v3.4.4` },
   { version: "3.4.3", tag: "v3.4.3", commit: null, actionsRun: null, url: `${REPOSITORY}/releases/tag/v3.4.3` },
   { version: "3.4.2", tag: "v3.4.2", commit: null, actionsRun: null, url: `${REPOSITORY}/releases/tag/v3.4.2` },

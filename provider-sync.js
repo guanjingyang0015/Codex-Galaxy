@@ -676,9 +676,32 @@ async function tableColumns(db, table) {
   }
 }
 
-async function updateSqliteThreadRuntime(databasePath, targetProvider, targetModel, rootThreads) {
+function rootThreadSqlFilter(columns, idColumn, nonRootIds = []) {
+  const clauses = [];
+  const params = [];
+  if (columns.has("thread_source")) {
+    clauses.push("lower(coalesce(thread_source, '')) not in ('subagent', 'sub_agent', 'internal', 'guardian_review')");
+  }
+  if (columns.has("source")) {
+    clauses.push("lower(coalesce(source, '')) not like '%subagent%'");
+    clauses.push("lower(coalesce(source, '')) not like '%sub_agent%'");
+    clauses.push("lower(coalesce(source, '')) not like '%internal%'");
+  }
+  if (nonRootIds.length) {
+    const placeholders = nonRootIds.map(() => "?").join(", ");
+    clauses.push(`("${idColumn}" is null or "${idColumn}" not in (${placeholders}))`);
+    params.push(...nonRootIds);
+  }
+  return {
+    sql: clauses.length ? ` and ${clauses.join(" and ")}` : "",
+    params,
+  };
+}
+
+async function updateSqliteThreadRuntime(databasePath, targetProvider, targetModel, rootThreads, nonRootThreadIds = new Set()) {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(databasePath);
+  const excludedIds = [...nonRootThreadIds].filter(Boolean);
   let updated = 0;
   let modelRowsUpdated = 0;
   try {
@@ -686,23 +709,26 @@ async function updateSqliteThreadRuntime(databasePath, targetProvider, targetMod
     for (const [table, idColumn] of [["threads", "id"], ["local_thread_catalog", "thread_id"]]) {
       const columns = await tableColumns(db, table);
       if (!columns.has(idColumn) || !columns.has("model_provider")) continue;
-      if (!rootThreads.size) {
-        updated += Number(db.prepare(`update "${table}" set model_provider = ? where coalesce(model_provider, '') <> ?`).run(targetProvider, targetProvider).changes || 0);
-      } else {
-        const update = db.prepare(`update "${table}" set model_provider = ? where "${idColumn}" = ? and coalesce(model_provider, '') <> ?`);
-        for (const threadId of rootThreads.keys()) updated += Number(update.run(targetProvider, threadId, targetProvider).changes || 0);
-      }
+      const filter = rootThreadSqlFilter(columns, idColumn, excludedIds);
+      updated += Number(
+        db.prepare(`update "${table}" set model_provider = ? where coalesce(model_provider, '') <> ?${filter.sql}`)
+          .run(targetProvider, targetProvider, ...filter.params).changes || 0,
+      );
     }
     const threadColumns = await tableColumns(db, "threads");
     if (threadColumns.has("id") && threadColumns.has("model")) {
-      if (targetModel && !rootThreads.size) {
-        const changes = Number(db.prepare("update threads set model = ? where coalesce(model, '') <> ?").run(targetModel, targetModel).changes || 0);
+      if (targetModel) {
+        const filter = rootThreadSqlFilter(threadColumns, "id", excludedIds);
+        const changes = Number(
+          db.prepare(`update threads set model = ? where coalesce(model, '') <> ?${filter.sql}`)
+            .run(targetModel, targetModel, ...filter.params).changes || 0,
+        );
         modelRowsUpdated += changes;
         updated += changes;
       } else {
         const update = db.prepare("update threads set model = ? where id = ? and coalesce(model, '') <> ?");
         for (const [threadId, thread] of rootThreads) {
-          const model = targetModel || thread.lastTurnModel;
+          const model = thread.lastTurnModel;
           if (!model) continue;
           const changes = Number(update.run(model, threadId, model).changes || 0);
           modelRowsUpdated += changes;
@@ -830,6 +856,7 @@ export async function syncProviderMetadata({ codexHome, targetProvider, targetMo
     const changes = [];
     const inspectedFiles = [];
     const rootThreads = new Map();
+    const nonRootThreadIds = new Set();
     let encryptedContentFiles = 0;
     const files = rewriteSessionFiles ? await rolloutFiles(codexHome) : [];
     if (!rewriteSessionFiles) {
@@ -837,7 +864,7 @@ export async function syncProviderMetadata({ codexHome, targetProvider, targetMo
       let sqliteRowsUpdated = 0;
       let modelRowsUpdated = 0;
       for (const database of databases) {
-        const update = await updateSqliteThreadRuntime(database, targetProvider, normalizedTargetModel, rootThreads);
+        const update = await updateSqliteThreadRuntime(database, targetProvider, normalizedTargetModel, rootThreads, nonRootThreadIds);
         sqliteRowsUpdated += update.rowsUpdated;
         modelRowsUpdated += update.modelRowsUpdated;
       }
@@ -931,6 +958,7 @@ export async function syncProviderMetadata({ codexHome, targetProvider, targetMo
         inspected.originalFileStamp = fileCacheStamp(entry.stat);
         inspectedFiles.push(inspected);
         if (!inspected.nonRoot && inspected.threadId) rootThreads.set(inspected.threadId, { hasUserEvent: inspected.hasUserEvent, lastTurnModel: inspected.lastTurnModel });
+        else if (inspected.nonRoot && inspected.threadId) nonRootThreadIds.add(inspected.threadId);
         if (inspected.changed) {
           changes.push(inspected);
           if (inspected.encryptedContent) encryptedContentFiles += 1;
@@ -1010,7 +1038,7 @@ export async function syncProviderMetadata({ codexHome, targetProvider, targetMo
       let sqliteRowsUpdated = 0;
       let modelRowsUpdated = 0;
       for (const database of databases) {
-        const sqliteUpdate = await updateSqliteThreadRuntime(database, targetProvider, normalizedTargetModel, rootThreads);
+        const sqliteUpdate = await updateSqliteThreadRuntime(database, targetProvider, normalizedTargetModel, rootThreads, nonRootThreadIds);
         sqliteRowsUpdated += sqliteUpdate.rowsUpdated;
         modelRowsUpdated += sqliteUpdate.modelRowsUpdated;
       }

@@ -448,3 +448,42 @@ test("session files recover projects missing from a provider-scoped root catalog
   assert.equal(library.threads.some((thread) => thread.id === "archived-session"), false);
   assert.equal(library.threads.some((thread) => thread.id === "subagent-session"), false);
 });
+
+test("sync filters non-chat thread_items, skips archived history, and keeps full readThreadDetail", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "codex-galaxy-history-filter-"));
+  const { DatabaseSync } = await import("node:sqlite");
+  const state = new DatabaseSync(path.join(home, "state_5.sqlite"));
+  state.exec("create table threads (id text primary key, title text, cwd text, model_provider text, project_id text, rollout_path text, updated_at_ms integer, archived integer, has_user_event integer, thread_source text)");
+  const insertThread = state.prepare("insert into threads values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  insertThread.run("active-thread", "Active chat", "C:\\work\\active", "galaxy", null, "", 1780000000000, 0, 1, "vscode");
+  insertThread.run("archived-thread", "Archived chat", "C:\\work\\archived", "galaxy", null, "", 1770000000000, 1, 1, "vscode");
+  state.close();
+
+  const history = new DatabaseSync(path.join(home, "thread_history_1.sqlite"));
+  history.exec("create table thread_items (thread_id text not null, turn_id text not null, item_id text not null, rollout_ordinal integer not null, created_at_ms integer not null, item_json text not null, item_type text not null default '')");
+  history.exec("create index idx_thread_items_user_messages on thread_items(thread_id, rollout_ordinal) where item_type = 'userMessage'");
+  const insertItem = history.prepare("insert into thread_items values (?, ?, ?, ?, ?, ?, ?)");
+  for (let i = 0; i < 220; i += 1) {
+    const type = i % 2 === 0 ? "userMessage" : "agentMessage";
+    insertItem.run("active-thread", `turn-${i}`, `item-${i}`, i, 1780000000000 + i, JSON.stringify({ type, content: [{ type: "text", text: `msg-${i}` }] }), type);
+  }
+  insertItem.run("active-thread", "turn-heavy", "item-heavy-1", 998, 1780000999000, JSON.stringify({ type: "reasoning", content: [{ type: "text", text: "huge reasoning" }] }), "reasoning");
+  insertItem.run("active-thread", "turn-heavy", "item-heavy-2", 999, 1780000999500, JSON.stringify({ type: "commandExecution", output: "huge command" }), "commandExecution");
+  insertItem.run("archived-thread", "turn-arch", "item-arch-1", 1, 1770000000100, JSON.stringify({ type: "userMessage", content: "should stay skipped" }), "userMessage");
+  history.close();
+
+  const libraryFile = path.join(home, "library.json");
+  const result = await syncConversations({ codexHome: home, libraryFile });
+  const library = await readLibrary(libraryFile);
+  assert.equal(result.threads, 1);
+  assert.equal(library.threads[0].id, "active-thread");
+  assert.equal(library.threads[0].messages.length, 200);
+  assert.equal(library.threads[0].messages[0].content, "msg-20");
+  assert.equal(library.threads[0].messages.at(-1).content, "msg-219");
+  assert.equal(library.threads[0].messages.some((m) => m.content.includes("huge")), false);
+
+  const detail = await readThreadDetail(library.threads[0], home);
+  assert.equal(detail.messages.length, 220);
+  assert.equal(detail.messages[0].content, "msg-0");
+  assert.equal(detail.messages.at(-1).content, "msg-219");
+});

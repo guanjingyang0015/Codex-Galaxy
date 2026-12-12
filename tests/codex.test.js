@@ -451,6 +451,31 @@ test("official capture rejects API auth and protects a captured account identity
   await assert.rejects(captureCurrent(paths, profile, vaultFile), /与该槽位不一致/);
 });
 
+test("switchProfile strips deprecated computer_use.windows.always_allowed_app_ids and liveProfileMatch detects it", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galaxy-deprecated-setting-"));
+  const paths = { home, config: path.join(home, "config.toml"), auth: path.join(home, "auth.json"), backupDir: path.join(home, "backups") };
+  const vaultFile = path.join(home, "vault.json");
+  const officialProfile = { id: "official-a", name: "Official A", kind: "official", model: "gpt-5.6" };
+  const apiProfile = { id: "api-a", name: "Relay A", kind: "api", baseUrl: "https://relay.example.com/v1", apiKey: "relay-key", model: "gpt-5.6", runtimeMode: "direct", runtimeProvider: "relay" };
+
+  await fs.writeFile(paths.config, 'model_provider = "openai"\ncli_auth_credentials_store = "file"\n[computer_use.windows.always_allowed_app_ids]\n"codex galaxy.exe" = true\n');
+  await fs.writeFile(paths.auth, '{"auth_mode":"chatgpt","tokens":{"account_id":"account-a","access_token":"token-a"}}\n');
+  await captureCurrent(paths, officialProfile, vaultFile);
+
+  assert.equal((await liveProfileMatch(paths, officialProfile, vaultFile)).matches, false);
+  await switchProfile(paths, officialProfile, vaultFile);
+  assert.equal((await liveProfileMatch(paths, officialProfile, vaultFile)).matches, true);
+  assert.equal(TOML.parse(await fs.readFile(paths.config, "utf8")).computer_use, undefined);
+
+  await fs.writeFile(paths.config, `${await fs.readFile(paths.config, "utf8")}\n[computer_use.windows.always_allowed_app_ids]\n"codex galaxy.exe" = true\n`);
+  await switchProfile(paths, apiProfile, vaultFile);
+  assert.equal(TOML.parse(await fs.readFile(paths.config, "utf8")).computer_use, undefined);
+  assert.equal((await liveProfileMatch(paths, apiProfile, vaultFile)).matches, true);
+
+  await fs.writeFile(paths.config, `${await fs.readFile(paths.config, "utf8")}\n[computer_use.windows.always_allowed_app_ids]\n"codex galaxy.exe" = true\n`);
+  assert.equal((await liveProfileMatch(paths, apiProfile, vaultFile)).matches, false);
+});
+
 test("legacy official snapshots without a stored fingerprint remain valid and protected", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "galaxy-legacy-official-"));
   const paths = { home, config: path.join(home, "config.toml"), auth: path.join(home, "auth.json"), backupDir: path.join(home, "backups") };
@@ -470,4 +495,29 @@ test("legacy official snapshots without a stored fingerprint remain valid and pr
 
   await fs.writeFile(paths.auth, '{"auth_mode":"chatgpt","tokens":{"account_id":"account-b","access_token":"token-b"}}\n');
   await assert.rejects(captureCurrent(paths, profile, vaultFile), /与该槽位不一致/);
+});
+
+test("switchProfile strips deprecated computer_use.windows.always_allowed_app_ids and liveProfileMatch detects it", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galaxy-deprecated-setting-"));
+  const paths = { home, config: path.join(home, "config.toml"), auth: path.join(home, "auth.json"), backupDir: path.join(home, "backups") };
+  const vaultFile = path.join(home, "vault.json");
+  const officialProfile = { id: "official-a", name: "Official A", kind: "official", model: "gpt-5.6" };
+  const apiProfile = { id: "api-a", name: "Relay A", kind: "api", baseUrl: "https://relay.example.com/v1", apiKey: "relay-key", model: "gpt-5.6", runtimeMode: "direct", runtimeProvider: "relay" };
+
+  await fs.writeFile(paths.config, 'model_provider = "openai"\ncli_auth_credentials_store = "file"\n[computer_use.windows.always_allowed_app_ids]\n"codex galaxy.exe" = true\n');
+  await fs.writeFile(paths.auth, '{"auth_mode":"chatgpt","tokens":{"account_id":"account-a","access_token":"token-a"}}\n');
+  await captureCurrent(paths, officialProfile, vaultFile);
+
+  assert.equal((await liveProfileMatch(paths, officialProfile, vaultFile)).matches, false);
+  await switchProfile(paths, officialProfile, vaultFile);
+  assert.equal((await liveProfileMatch(paths, officialProfile, vaultFile)).matches, true);
+  assert.equal(TOML.parse(await fs.readFile(paths.config, "utf8")).computer_use, undefined);
+
+  await fs.writeFile(paths.config, `${await fs.readFile(paths.config, "utf8")}\n[computer_use.windows.always_allowed_app_ids]\n"codex galaxy.exe" = true\n`);
+  await switchProfile(paths, apiProfile, vaultFile);
+  assert.equal(TOML.parse(await fs.readFile(paths.config, "utf8")).computer_use, undefined);
+  assert.equal((await liveProfileMatch(paths, apiProfile, vaultFile)).matches, true);
+
+  await fs.writeFile(paths.config, `${await fs.readFile(paths.config, "utf8")}\n[computer_use.windows.always_allowed_app_ids]\n"codex galaxy.exe" = true\n`);
+  assert.equal((await liveProfileMatch(paths, apiProfile, vaultFile)).matches, false);
 });

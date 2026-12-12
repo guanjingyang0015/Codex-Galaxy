@@ -60,12 +60,25 @@ function unfinishedTurns(turns, latestItems, { now = Date.now(), staleAfterMs = 
   });
 }
 
-function latestItemTimes(db, tables) {
+function latestItemTimes(db, tables, threadIds = null) {
   const result = new Map();
+  const targetIds = threadIds
+    ? [...new Set([...threadIds].map((id) => String(id || "").trim()).filter(Boolean))]
+    : null;
+  if (targetIds && !targetIds.length) return result;
   for (const table of ["thread_items", "thread_realtime_items"]) {
     if (!tables.includes(table)) continue;
     const columns = db.prepare(`pragma table_info("${table}")`).all().map((row) => row.name);
     if (!columns.includes("thread_id") || !columns.includes("created_at_ms")) continue;
+    if (targetIds) {
+      const stmt = db.prepare(`select max(created_at_ms) as latest from "${table}" where thread_id = ?`);
+      for (const key of targetIds) {
+        const row = stmt.get(key);
+        const latest = timestampMs(row?.latest);
+        if (latest !== null) result.set(key, Math.max(result.get(key) || 0, latest));
+      }
+      continue;
+    }
     for (const row of db.prepare(`select thread_id, max(created_at_ms) as latest from "${table}" group by thread_id`).all()) {
       const key = String(row.thread_id || "");
       if (!key) continue;
@@ -102,7 +115,13 @@ export async function inspectCodexActivity(codexHome) {
       const rows = readTurnRows(db, tables);
       if (!rows) continue;
       inspected = true;
-      const latestItems = latestItemTimes(db, tables);
+      const candidateThreadIds = new Set(
+        rows
+          .filter((row) => !isTerminalTurn(row) && !laterTurnExists(row, rows))
+          .map((row) => String(row.thread_id || "").trim())
+          .filter(Boolean),
+      );
+      const latestItems = latestItemTimes(db, tables, candidateThreadIds);
       const active = unfinishedTurns(rows, latestItems);
       for (const row of active) {
         const id = String(row.thread_id || "");

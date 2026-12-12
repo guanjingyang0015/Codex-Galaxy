@@ -112,8 +112,8 @@ async function readSessionFile(file) {
 }
 
 export async function syncConversations({ codexHome, libraryFile, accountId, preserveLocalProjects = false, onProgress = null }) {
-  const historyMessages = await readThreadHistoryMessages(codexHome);
-  const catalogResult = await readThreadCatalog(codexHome, new Set(historyMessages.keys()));
+  const historyThreadIds = await readThreadHistoryThreadIds(codexHome);
+  const catalogResult = await readThreadCatalog(codexHome, historyThreadIds);
   const catalog = catalogResult.threads;
   const files = await rolloutFilesForSync(codexHome, {
     catalog,
@@ -122,12 +122,19 @@ export async function syncConversations({ codexHome, libraryFile, accountId, pre
   });
   const index = await readJsonLines(path.join(codexHome, "session_index.jsonl"));
   const prior = await readJson(libraryFile, { version: 2, threads: [] });
-  if (!catalog.length && !files.length && !historyMessages.size && Array.isArray(prior.threads)) {
+  if (!catalog.length && !files.length && !historyThreadIds.size && Array.isArray(prior.threads)) {
     const syncedAt = prior.syncedAt || null;
     onProgress?.({ phase: "write", completed: 0, total: 0 });
     onProgress?.({ phase: "complete", completed: prior.threads.length, total: prior.threads.length });
     return { files: 0, imported: 0, threads: prior.threads.length, latestThreadId: prior.threads[0]?.id || null, removed: 0, syncedAt, preservedExisting: true };
   }
+  const targetHistoryIds = [...new Set([
+    ...catalog.map((item) => item.id),
+    ...(preserveLocalProjects ? prior.threads.map((item) => item.id) : []),
+  ])].filter((id) => id && !catalogResult.archivedIds.has(id));
+  const historyMessages = targetHistoryIds.length
+    ? await readThreadHistoryMessages(codexHome, { threadIds: targetHistoryIds, maxMessagesPerThread: 200 })
+    : new Map();
   const priorById = new Map(prior.threads.map((thread) => [thread.id, thread]));
   const byId = new Map();
   const total = catalog.length + index.length + files.length;
@@ -479,8 +486,9 @@ function resolveRolloutPath(codexHome, value) {
 }
 
 export async function readThreadDetail(thread, codexHome) {
+  const targetIds = [String(thread.id)];
   if (!thread.source) {
-    const messages = (await readThreadHistoryMessages(codexHome)).get(String(thread.id)) || [];
+    const messages = (await readThreadHistoryMessages(codexHome, { threadIds: targetIds })).get(String(thread.id)) || [];
     return { ...thread, messages: sortMessages(messages), compatibility: { encryptedContent: false } };
   }
   let content;
@@ -500,7 +508,7 @@ export async function readThreadDetail(thread, codexHome) {
   // Desktop history can contain items that have not yet been flushed to the
   // rollout file. Merge it into the detail view so reopening Galaxy does not
   // make a partially written rollout look like lost chat history.
-  const history = (await readThreadHistoryMessages(codexHome)).get(String(thread.id)) || [];
+  const history = (await readThreadHistoryMessages(codexHome, { threadIds: targetIds })).get(String(thread.id)) || [];
   mergeMessages(messages, history);
   return {
     ...thread,
@@ -511,34 +519,119 @@ export async function readThreadDetail(thread, codexHome) {
   };
 }
 
-async function readThreadHistoryMessages(codexHome) {
-  const result = new Map();
+const HISTORY_ITEM_TYPE_SQL = "(item_type = '' or lower(item_type) in ('usermessage', 'agentmessage', 'user_message', 'assistant_message', 'agent_message', 'user', 'assistant'))";
+
+async function readThreadHistoryThreadIds(codexHome) {
+  const ids = new Set();
   let DatabaseSync;
-  try { ({ DatabaseSync } = await import("node:sqlite")); } catch { return result; }
+  try { ({ DatabaseSync } = await import("node:sqlite")); } catch { return ids; }
   const entries = await fs.readdir(codexHome, { withFileTypes: true }).catch(() => []);
   const databases = entries.filter((entry) => entry.isFile() && /^thread_history(?:_\d+)?\.sqlite$/i.test(entry.name)).map((entry) => path.join(codexHome, entry.name));
   for (const databasePath of databases) {
     let db;
     try { db = new DatabaseSync(databasePath, { readOnly: true }); } catch { continue; }
     try {
-      const columns = db.prepare("pragma table_info(thread_items)").all().map((row) => row.name);
-      if (!columns.includes("thread_id") || !columns.includes("item_json")) continue;
-      const rows = db.prepare("select thread_id, item_json, item_type, created_at_ms from thread_items order by created_at_ms asc").all();
-      for (const row of rows) {
-        let item;
-        try { item = JSON.parse(row.item_json); } catch { continue; }
-        const type = String(item?.type || row.item_type || "").toLowerCase();
-        const role = type.includes("user") ? "user" : type.includes("assistant") || type.includes("agent") ? "assistant" : null;
-        if (!role) continue;
-        const content = textOf(item.content ?? item.message ?? item.output ?? item.text ?? item.summary);
-        if (!content) continue;
-        const id = String(row.thread_id || "");
-        if (!id) continue;
-        const timestamp = row.created_at_ms ? new Date(Number(row.created_at_ms)).toISOString() : null;
-        const fingerprint = crypto.createHash("sha1").update(`${role}\0${content}`).digest("hex");
-        const list = result.get(id) || [];
-        if (!list.some((message) => message.fingerprint === fingerprint)) list.push({ role, content: content.slice(0, 12000), timestamp, source: databasePath, fingerprint });
-        result.set(id, list);
+      const tables = new Set(db.prepare("select name from sqlite_master where type='table'").all().map((row) => row.name));
+      if (!tables.has("thread_items")) continue;
+      const columns = new Set(db.prepare("pragma table_info(thread_items)").all().map((row) => row.name));
+      if (!columns.has("thread_id")) continue;
+      const hasUserMessageIndex = Boolean(
+        db.prepare("select 1 from sqlite_master where type='index' and name='idx_thread_items_user_messages'").get(),
+      );
+      if (hasUserMessageIndex && columns.has("item_type")) {
+        for (const row of db.prepare("select distinct thread_id from thread_items where item_type = 'userMessage'").iterate()) {
+          const id = String(row.thread_id || "").trim();
+          if (id) ids.add(id);
+        }
+        if (tables.has("thread_history_projection_state")) {
+          const projCols = new Set(db.prepare("pragma table_info(thread_history_projection_state)").all().map((row) => row.name));
+          if (projCols.has("thread_id")) {
+            for (const row of db.prepare("select thread_id from thread_history_projection_state").iterate()) {
+              const id = String(row.thread_id || "").trim();
+              if (id) ids.add(id);
+            }
+          }
+        }
+      } else {
+        for (const row of db.prepare("select distinct thread_id from thread_items").iterate()) {
+          const id = String(row.thread_id || "").trim();
+          if (id) ids.add(id);
+        }
+      }
+    } catch {
+      // History projection is optional; rollout/metadata catalogs remain usable.
+    } finally { db.close(); }
+  }
+  return ids;
+}
+
+function appendHistoryRow(result, row, databasePath, maxMessagesPerThread = null) {
+  let item;
+  try { item = JSON.parse(row.item_json); } catch { return; }
+  const type = String(item?.type || row.item_type || "").toLowerCase();
+  const role = type.includes("user") ? "user" : type.includes("assistant") || type.includes("agent") ? "assistant" : null;
+  if (!role) return;
+  const content = textOf(item.content ?? item.message ?? item.output ?? item.text ?? item.summary);
+  if (!content) return;
+  const id = String(row.thread_id || "");
+  if (!id) return;
+  const timestamp = row.created_at_ms ? new Date(Number(row.created_at_ms)).toISOString() : null;
+  const fingerprint = crypto.createHash("sha1").update(`${role}\0${content}`).digest("hex");
+  const list = result.get(id) || [];
+  if (!list.some((message) => message.fingerprint === fingerprint)) {
+    list.push({ role, content: content.slice(0, 12000), timestamp, source: databasePath, fingerprint });
+    if (Number.isInteger(maxMessagesPerThread) && maxMessagesPerThread > 0 && list.length > maxMessagesPerThread) {
+      list.shift();
+    }
+  }
+  result.set(id, list);
+}
+
+async function readThreadHistoryMessages(codexHome, { threadIds = null, maxMessagesPerThread = null } = {}) {
+  const result = new Map();
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import("node:sqlite")); } catch { return result; }
+  const targetIds = threadIds
+    ? [...new Set([...threadIds].map((id) => String(id || "").trim()).filter(Boolean))]
+    : null;
+  if (targetIds && !targetIds.length) return result;
+  const entries = await fs.readdir(codexHome, { withFileTypes: true }).catch(() => []);
+  const databases = entries.filter((entry) => entry.isFile() && /^thread_history(?:_\d+)?\.sqlite$/i.test(entry.name)).map((entry) => path.join(codexHome, entry.name));
+  for (const databasePath of databases) {
+    let db;
+    try { db = new DatabaseSync(databasePath, { readOnly: true }); } catch { continue; }
+    try {
+      const columns = new Set(db.prepare("pragma table_info(thread_items)").all().map((row) => row.name));
+      if (!columns.has("thread_id") || !columns.has("item_json")) continue;
+      const itemTypeSelect = columns.has("item_type") ? "item_type" : "'' as item_type";
+      const createdSelect = columns.has("created_at_ms") ? "created_at_ms" : "null as created_at_ms";
+      const typeFilter = columns.has("item_type") ? ` and ${HISTORY_ITEM_TYPE_SQL}` : "";
+      const orderCol = columns.has("rollout_ordinal")
+        ? "rollout_ordinal"
+        : columns.has("created_at_ms")
+          ? "created_at_ms"
+          : "rowid";
+      if (targetIds) {
+        const limit = Number.isInteger(maxMessagesPerThread) && maxMessagesPerThread > 0 ? maxMessagesPerThread : null;
+        if (limit) {
+          const stmt = db.prepare(`select thread_id, item_json, ${itemTypeSelect}, ${createdSelect} from thread_items where thread_id = ?${typeFilter} order by ${orderCol} desc limit ?`);
+          for (const threadId of targetIds) {
+            const recentRows = [];
+            for (const row of stmt.iterate(threadId, limit)) recentRows.push(row);
+            for (let index = recentRows.length - 1; index >= 0; index -= 1) {
+              appendHistoryRow(result, recentRows[index], databasePath, limit);
+            }
+          }
+        } else {
+          const stmt = db.prepare(`select thread_id, item_json, ${itemTypeSelect}, ${createdSelect} from thread_items where thread_id = ?${typeFilter} order by ${orderCol} asc`);
+          for (const threadId of targetIds) {
+            for (const row of stmt.iterate(threadId)) appendHistoryRow(result, row, databasePath);
+          }
+        }
+      } else {
+        const fullTypeFilter = columns.has("item_type") ? ` where ${HISTORY_ITEM_TYPE_SQL}` : "";
+        const stmt = db.prepare(`select thread_id, item_json, ${itemTypeSelect}, ${createdSelect} from thread_items${fullTypeFilter} order by ${orderCol} asc`);
+        for (const row of stmt.iterate()) appendHistoryRow(result, row, databasePath, maxMessagesPerThread);
       }
     } catch {
       // History projection is optional; rollout/metadata catalogs remain usable.

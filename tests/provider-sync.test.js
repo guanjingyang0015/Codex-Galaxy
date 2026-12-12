@@ -584,3 +584,31 @@ test("official sync removes provider reasoning content before replay and preserv
   await restoreProviderMetadata({ codexHome: home, backupDir: result.backupDir });
   assert.equal(await fs.readFile(file, "utf8"), original);
 });
+
+test("provider sync updates SQLite-only paginated threads while preserving file and SQLite subagents", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galaxy-provider-sqlite-paginated-"));
+  const sessions = path.join(home, "sessions");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.writeFile(path.join(sessions, "root.jsonl"), `${JSON.stringify({ type: "session_meta", payload: { id: "file-root", cwd: "C:\\project", model_provider: "openai" } })}\n`);
+  await fs.writeFile(path.join(sessions, "child.jsonl"), `${JSON.stringify({ type: "session_meta", payload: { id: "file-subagent", source: { subagent: "worker" }, model_provider: "openai" } })}\n`);
+
+  const { DatabaseSync } = await import("node:sqlite");
+  const databasePath = path.join(home, "state_5.sqlite");
+  const db = new DatabaseSync(databasePath);
+  db.exec("create table threads (id text primary key, model_provider text, model text, source text, thread_source text, has_user_event integer)");
+  const insert = db.prepare("insert into threads values (?, ?, ?, ?, ?, ?)");
+  insert.run("file-root", "openai", "gpt-5.6", "vscode", "vscode", 1);
+  insert.run("file-subagent", "openai", "gpt-5.6", '{"subagent":{"other":"worker"}}', "subagent", 0);
+  insert.run("sqlite-only-root", "openai", "gpt-5.6", "vscode", "vscode", 1);
+  insert.run("sqlite-only-subagent", "openai", "gpt-5.6", '{"subagent":{"other":"guardian"}}', "guardian_review", 0);
+  db.close();
+
+  const result = await syncProviderMetadata({ codexHome: home, targetProvider: "galaxy" });
+  const verify = new DatabaseSync(databasePath, { readOnly: true });
+  assert.equal(verify.prepare("select model_provider from threads where id = ?").get("file-root").model_provider, "galaxy");
+  assert.equal(verify.prepare("select model_provider from threads where id = ?").get("sqlite-only-root").model_provider, "galaxy");
+  assert.equal(verify.prepare("select model_provider from threads where id = ?").get("file-subagent").model_provider, "openai");
+  assert.equal(verify.prepare("select model_provider from threads where id = ?").get("sqlite-only-subagent").model_provider, "openai");
+  verify.close();
+  assert.equal(result.sqliteRowsUpdated, 2);
+});

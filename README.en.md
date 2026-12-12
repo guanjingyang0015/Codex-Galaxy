@@ -6,9 +6,9 @@
 
 Codex Galaxy is a local desktop utility for switching between Codex accounts and compatible APIs while continuing project tasks saved on the same computer.
 
-**Current version: Codex Galaxy 3.4.4**
+**Current version: Codex Galaxy 3.4.5**
 
-The account screen loads without waiting for project or plugin scans. Closing the window exits Galaxy. With a conversion gateway active, you can keep it running or fully quit, which stops the gateway and disables its login startup. Fully quitting does not close Codex, but interrupts requests using that gateway. Official and direct API routes are unaffected.
+The account screen loads without waiting for project or plugin scans. Closing the window fully exits when using official or direct API routes. With a conversion gateway active, closing the window automatically hands off the background gateway and keeps login startup enabled (or hides to tray if a reply is in flight) so Codex stays connected without manual prompts.
 
 After upgrading, resync the current API profile once. Auto compatibility sends a short streaming Responses probe for the default model before choosing direct mode. The installed Windows app restores any required conversion gateway in the background at sign-in without opening the management window. Official and direct profiles do not need this login item.
 

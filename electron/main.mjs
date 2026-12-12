@@ -281,7 +281,7 @@ function startCodexVersionOverlay() {
 }
 
 let exitPending = false;
-async function quitFromTray() {
+async function quitFromTray({ allowDirectQuit = false } = {}) {
   if (exitPending || quitting) return;
   if (switching || cleaning || repairing || launching || refreshing) {
     await dialog.showMessageBox({ message: "请等待账号切换或本地数据操作完成后再退出 Galaxy。" });
@@ -289,60 +289,70 @@ async function quitFromTray() {
   }
   exitPending = true;
   try {
-  await gatewayStartup;
-  const detached = await readGatewayHostState(dataPaths.root);
-  const gatewayMode = responsesGateway.status.running || detached?.status === "ready";
-  const auditRunning = auditTasks.size > 0;
-  if (!gatewayMode && !auditRunning) {
-    updateGatewayLoginItem(false);
-    quitting = true;
-    app.quit();
-    return;
-  }
-  const options = {
-    type: "warning",
-    title: "退出 Codex Galaxy",
-    message: "退出 Galaxy 后，Codex 仍会保持运行。",
-    detail: (gatewayMode
-      ? "彻底退出会停止本地网关并取消登录自启：如果 Codex 正使用协议转换，当前请求会中断，重新打开 Galaxy 可恢复连接。保留网关可让 Codex 继续联网。官方账号和直连 API 不受影响。"
-      : "退出会停止 Galaxy 的后台工作，不关闭 Codex 或修改登录状态。")
-      + (auditRunning ? " 正在执行的 API 检测也会停止。" : ""),
-    buttons: gatewayMode ? ["取消", "保留网关并退出", "彻底退出"] : ["取消", "彻底退出"],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  };
-  const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
-  const choice = owner ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
-  if (choice.response === 0) return;
-  if (gatewayMode && choice.response === 1 && responsesGateway.status.running) {
-    const handedOff = await handoffGatewayToHost({ gateway: responsesGateway, root: dataPaths.root }).catch((error) => ({ handedOff: false, error }));
-    if (!handedOff.handedOff) {
-      const message = handedOff.reason === "busy"
-        ? "Codex 当前仍有回复或请求正在进行。为避免中断，请等待当前任务完成后再退出 Galaxy。"
-        : handedOff.error?.message || "本地 API 网关未能安全移交，Galaxy 仍保持运行。";
-      const errorOptions = {
-        type: "warning",
-        title: "暂时无法安全退出",
-        message,
-        detail: "Codex 和本地 API 网关没有被关闭。完成当前任务后，再从托盘菜单选择“退出”。",
-        buttons: ["知道了"],
-        noLink: true,
-      };
-      if (owner) await dialog.showMessageBox(owner, errorOptions);
-      else await dialog.showMessageBox(errorOptions);
+    await gatewayStartup;
+    const detached = await readGatewayHostState(dataPaths.root);
+    const gatewayMode = responsesGateway.status.running || detached?.status === "ready";
+    const auditRunning = auditTasks.size > 0;
+    if (!gatewayMode && !auditRunning) {
+      updateGatewayLoginItem(false);
+      quitting = true;
+      app.quit();
       return;
     }
-    gatewayHandoffCompleted = true;
-  }
-  if (!gatewayMode || choice.response === 2) {
-    const stopped = await stopOwnedGatewayHost(dataPaths.root, { force: true });
-    if (stopped.timedOut) throw new Error("后台网关尚未确认退出，请稍后重试。");
-    await responsesGateway.stop({ force: true });
-    updateGatewayLoginItem(false);
-  }
-  quitting = true;
-  app.quit();
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    if (auditRunning) {
+      const options = {
+        type: "warning",
+        title: "退出 Codex Galaxy",
+        message: "后台 API 检测尚未完成，确定停止检测并退出吗？",
+        detail: gatewayMode
+          ? "退出后正在执行的 API 检测会停止；若本地 API 网关正在运行，Galaxy 会自动保留网关让 Codex 继续联网。"
+          : "退出会停止正在执行的 API 检测，不会关闭 Codex 或修改登录状态。",
+        buttons: ["取消", "停止检测并退出"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      };
+      const choice = owner ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
+      if (choice.response === 0) return;
+    }
+    if (gatewayMode) {
+      updateGatewayLoginItem(true);
+      if (responsesGateway.status.running) {
+        const handedOff = await handoffGatewayToHost({ gateway: responsesGateway, root: dataPaths.root }).catch((error) => ({ handedOff: false, error }));
+        if (!handedOff.handedOff) {
+          updateGatewayTray();
+          if (!allowDirectQuit && owner && owner.isVisible()) {
+            owner.hide();
+            auditNotification(
+              "Codex Galaxy 已转入托盘运行",
+              handedOff.reason === "busy"
+                ? "Codex 正在生成回复，Galaxy 自动保留后台网关避免断连。"
+                : "Galaxy 已在后台继续保持本地网关运行，确保 Codex 正常联网。",
+            );
+            return;
+          }
+          if (handedOff.reason === "busy") {
+            auditNotification(
+              "Codex 正在生成回复",
+              "为避免当前回复中断，Galaxy 继续在托盘保留本地网关。",
+            );
+            return;
+          }
+          await stopOwnedGatewayHost(dataPaths.root, { force: true }).catch(() => {});
+          await responsesGateway.stop({ force: true }).catch(() => {});
+          quitting = true;
+          app.quit();
+          return;
+        }
+        gatewayHandoffCompleted = true;
+      }
+      quitting = true;
+      app.quit();
+      return;
+    }
+    quitting = true;
+    app.quit();
   } catch {
     dialog.showErrorBox("暂时无法退出 Galaxy", "后台工作尚未安全停止，请稍后重试。");
   } finally {
@@ -364,7 +374,7 @@ function updateGatewayTray() {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: "打开 Codex Galaxy", click: showMainWindow },
       { type: "separator" },
-      { label: "退出", click: () => { quitFromTray().catch(() => {}); } },
+      { label: "退出", click: () => { quitFromTray({ allowDirectQuit: true }).catch(() => {}); } },
     ]));
     tray.on("double-click", showMainWindow);
   }
@@ -414,6 +424,9 @@ async function prepareProfileRuntime(profile, { keepGateway = false } = {}) {
       if (profile.kind === "api" && Array.isArray(runtime.profile?.modelCatalog)) {
         await setModelCatalog(profile.id, profile.model, profile.baseUrl, runtime.profile.modelCatalog, dataPaths);
       }
+      if (runtime.profile?.runtimeMode !== "gateway") {
+        await stopOwnedGatewayHost(dataPaths.root).catch(() => {});
+      }
       updateGatewayLoginItem(runtime.profile?.runtimeMode === "gateway");
       updateGatewayTray();
     },
@@ -427,11 +440,20 @@ async function prepareProfileRuntime(profile, { keepGateway = false } = {}) {
 
 async function restoreCurrentApiGateway() {
   const { data } = await loadProfiles(dataPaths);
-  if (!data.currentId) { updateGatewayLoginItem(false); return; }
+  if (!data.currentId) {
+    updateGatewayLoginItem(false);
+    await stopOwnedGatewayHost(dataPaths.root).catch(() => {});
+    return;
+  }
   const profile = await profileForSwitch(data.currentId, dataPaths);
-  if (profile.kind !== "api") { updateGatewayLoginItem(false); return; }
+  if (profile.kind !== "api") {
+    updateGatewayLoginItem(false);
+    await stopOwnedGatewayHost(dataPaths.root).catch(() => {});
+    return;
+  }
   if (profile.runtimeMode !== "gateway") {
     updateGatewayLoginItem(false);
+    await stopOwnedGatewayHost(dataPaths.root).catch(() => {});
     await responsesGateway.stop().catch(() => {});
     updateGatewayTray();
     return;
